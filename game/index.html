@@ -3,259 +3,384 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NEON DASH — built from one prompt</title>
+<title>NEON DASH — a one-file neon arcade game</title>
 <style>
-  html, body { margin:0; padding:0; background:#05060f; height:100%; overflow:hidden;
-    font-family:"Segoe UI", system-ui, sans-serif; }
-  #wrap { position:fixed; inset:0; display:flex; align-items:center; justify-content:center;
-    background:radial-gradient(1200px 700px at 50% 38%, #0d1230 0%, #05060f 70%); }
-  canvas { width:min(96vw, 177.7vh); aspect-ratio:16/9; display:block; border-radius:10px;
-    box-shadow:0 0 60px rgba(64,224,255,.25), 0 0 140px rgba(255,62,164,.15); background:#070a1c; }
+  html, body { margin: 0; height: 100%; background: #04040e; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
 </style>
 </head>
 <body>
-<div id="wrap"><canvas id="game" width="960" height="540"></canvas></div>
+<canvas id="game"></canvas>
 <script>
-'use strict';
-// NEON DASH — dodge the magenta blocks, catch the gold stars.
-// Move with the mouse or arrow keys. 3 hits and the run ends.
-const cv = document.getElementById('game');
-const ctx = cv.getContext('2d');
-const W = cv.width, H = cv.height;
-const DEMO = new URLSearchParams(location.search).has('demo');
-
-// ---------- state ----------
-let state = 'title';            // title | play | over
-let t = 0;                      // frames since run start
-let score = 0, best = 0, lives = 3;
-let shake = 0, flash = 0;
-let spawnTimer = 0;
-const player = { x: W/2, y: H-70, r: 14, vx: 0 };
-const blocks = [], stars = [], parts = [], pops = [], trail = [];
-const keys = {};
-let mouseX = null;
-
-const bgStars = Array.from({length: 90}, () => ({
-  x: Math.random()*W, y: Math.random()*H, s: Math.random()*1.8+0.4, v: Math.random()*0.5+0.15
-}));
-
-// ---------- input ----------
-addEventListener('keydown', e => {
-  keys[e.key] = true;
-  if ((e.key === ' ' || e.key === 'Enter')) activate();
-  if ([' ','ArrowLeft','ArrowRight'].includes(e.key)) e.preventDefault();
-});
-addEventListener('keyup', e => keys[e.key] = false);
-cv.addEventListener('mousemove', e => {
-  const r = cv.getBoundingClientRect();
-  mouseX = (e.clientX - r.left) * (W / r.width);
-});
-cv.addEventListener('click', activate);
-function activate() {
-  if (state !== 'play') startRun();
+// NEON DASH — a one-file neon arcade dodger/collector.
+// Pilot a glowing orb with WASD or the arrow keys. Dodge the falling
+// magenta hazards, catch the gold stars, protect your three hearts.
+// Speed and spawn pressure ramp up the longer you survive.
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const TAU = Math.PI * 2;
+const HUD_H = 56;
+const COLORS = {
+  orb: '#4df3ff', orbCore: '#eaffff', hazard: '#ff2d78', hazardEdge: '#ff8fb8',
+  star: '#ffd94d', starCore: '#fff6c9', heart: '#ff4d6d', grid: 'rgba(70,120,255,0.10)',
+  ink: '#dff6ff'
+};
+const keysDown = new Set();
+const demoMode = new URLSearchParams(location.search).has('demo');
+const player = { x: 0, y: 0, vx: 0, vy: 0, r: 13, invuln: 0 };
+const hazards = [];
+const stars = [];
+const popups = [];
+const particles = [];
+let trailAcc = 0;
+const state = {
+  mode: 'title', score: 0, best: 0, hearts: 3, elapsed: 0,
+  hazardTimer: 0, starTimer: 0, shake: 0, flash: 0, overTimer: 0
+};
+const MAX_SPEED = 330;
+const STAR_POINTS = 10;
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+  if (state.mode === 'title') { player.x = canvas.width / 2; player.y = canvas.height * 0.62; }
 }
-
-function startRun() {
-  state = 'play'; t = 0; score = 0; lives = 3; shake = 0; flash = 0;
-  blocks.length = 0; stars.length = 0; parts.length = 0; pops.length = 0; trail.length = 0;
-  player.x = W/2; player.vx = 0; spawnTimer = 30;
+function loadBest() {
+  try { state.best = parseInt(localStorage.getItem('neonDashBest') || '0', 10) || 0; }
+  catch (e) { state.best = 0; }
 }
-
-// ---------- spawning ----------
-function spawn() {
-  const speed = 2.2 + Math.min(3.8, t/1400);
-  if (Math.random() < 0.72) {
-    const s = 22 + Math.random()*26;
-    blocks.push({ x: 20+Math.random()*(W-40), y: -s, s, vy: speed*(0.85+Math.random()*0.5),
-                  rot: Math.random()*Math.PI, vr: (Math.random()-0.5)*0.06 });
-  } else {
-    stars.push({ x: 24+Math.random()*(W-48), y: -16, r: 11, vy: speed*0.9, ph: Math.random()*6.28 });
-  }
+function saveBest() {
+  try { localStorage.setItem('neonDashBest', String(state.best)); } catch (e) { /* private mode */ }
 }
-
-// ---------- fx ----------
-function burst(x, y, color, n) {
+function resetRun() {
+  state.score = 0; state.hearts = 3; state.elapsed = 0;
+  state.hazardTimer = 0.4; state.starTimer = 0.2; state.shake = 0; state.flash = 0;
+  hazards.length = 0; stars.length = 0; popups.length = 0; particles.length = 0;
+  player.x = canvas.width / 2; player.y = canvas.height * 0.62;
+  player.vx = 0; player.vy = 0; player.invuln = 0;
+}
+function startGame() { resetRun(); state.mode = 'play'; }
+function gameOver() {
+  state.mode = 'over'; state.overTimer = 0;
+  if (state.score > state.best) { state.best = state.score; saveBest(); }
+}
+function difficulty() { return 1 + state.elapsed / 40; }
+function spawnHazard() {
+  const size = 22 + Math.random() * 18;
+  hazards.push({
+    x: 30 + Math.random() * (canvas.width - 60), y: -40,
+    vy: (125 + Math.random() * 75) * difficulty(), size: size,
+    sway: Math.random() * TAU, swaySpeed: 0.8 + Math.random() * 1.4,
+    swayAmp: 14 + Math.random() * 26, angle: Math.random() * TAU,
+    spin: (Math.random() - 0.5) * 1.6
+  });
+}
+function spawnStar() {
+  stars.push({
+    x: 36 + Math.random() * (canvas.width - 72),
+    y: HUD_H + 30 + Math.random() * (canvas.height - HUD_H - 140),
+    r: 10, vy: 14 + Math.random() * 16, spin: Math.random() * TAU, born: state.elapsed
+  });
+}
+function addPopup(x, y, text) { popups.push({ x: x, y: y, text: text, life: 0.9 }); }
+function spawnBurst(x, y, color, n) {
   for (let i = 0; i < n; i++) {
-    const a = Math.random()*6.283, sp = 1+Math.random()*3.4;
-    parts.push({ x, y, vx: Math.cos(a)*sp, vy: Math.sin(a)*sp, life: 22+Math.random()*16,
-                 max: 38, color, r: 1.5+Math.random()*2.2 });
+    const a = Math.random() * TAU, sp = 40 + Math.random() * 150;
+    particles.push({
+      x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+      life: 0.45 + Math.random() * 0.3, max: 0.75, r: 1.6 + Math.random() * 2.2, color: color
+    });
   }
 }
-
-// demo autopilot: chase the lowest star, dodge the nearest falling block
-function demoDrive() {
-  let target = W/2;
-  let danger = null, dd = 1e9;
-  for (const b of blocks) {
-    if (b.y > H-260 && b.y < player.y) { const d = Math.abs(b.x-player.x); if (d < dd) { dd = d; danger = b; } }
-  }
-  if (danger && dd < 90) target = danger.x + (player.x < danger.x ? -170 : 170);
-  else if (stars.length) {
-    let s = stars[0], bd = 1e9;
-    for (const st of stars) { const d = Math.abs(st.x-player.x)+Math.abs(st.y-player.y)*0.4; if (d<bd){bd=d;s=st;} }
-    target = s.x;
-  }
-  player.x += Math.max(-9, Math.min(9, (target-player.x)*0.14));
+function hurtPlayer(hz) {
+  state.hearts -= 1; state.shake = 0.35; state.flash = 0.5; player.invuln = 1.4;
+  addPopup(player.x, player.y - 26, '-1 ♥');
+  hazards.splice(hazards.indexOf(hz), 1);
+  if (state.hearts <= 0) gameOver();
 }
-
-// ---------- update ----------
-function update() {
-  for (const s of bgStars) { s.y += s.v; if (s.y > H) { s.y = -2; s.x = Math.random()*W; } }
-  for (let i = parts.length-1; i >= 0; i--) {
-    const p = parts[i]; p.x += p.vx; p.y += p.vy; p.vy += 0.05; if (--p.life <= 0) parts.splice(i,1);
+function autopilot() {
+  // Demo driver: chase the nearest star, shy away from falling hazards.
+  let tx = canvas.width / 2, ty = canvas.height * 0.62, nearest = Infinity;
+  for (const s of stars) {
+    const d = (s.x - player.x) * (s.x - player.x) + (s.y - player.y) * (s.y - player.y);
+    if (d < nearest) { nearest = d; tx = s.x; ty = s.y; }
   }
-  if (state !== 'play') return;
-  t++;
-  score += 1;
-  trail.push({ x: player.x, y: player.y });
-  if (trail.length > 14) trail.shift();
-  if (DEMO) demoDrive();
-  else {
-    if (mouseX !== null) player.x += (mouseX - player.x) * 0.35;
-    if (keys['ArrowLeft'])  player.x -= 8;
-    if (keys['ArrowRight']) player.x += 8;
-  }
-  player.x = Math.max(player.r+4, Math.min(W-player.r-4, player.x));
-  if (--spawnTimer <= 0) { spawn(); spawnTimer = Math.max(16, 34 - t/160) + Math.random()*10; }
-
-  for (let i = blocks.length-1; i >= 0; i--) {
-    const b = blocks[i]; b.y += b.vy; b.rot += b.vr;
-    if (b.y - b.s > H) { blocks.splice(i,1); continue; }
-    const dx = b.x-player.x, dy = b.y-player.y;
-    if (dx*dx + dy*dy < (player.r + b.s*0.62)**2) {
-      blocks.splice(i,1); lives--; shake = 14; flash = 0.55;
-      burst(player.x, player.y, '#ff3ea4', 26);
-      if (lives <= 0) { state = 'over'; best = Math.max(best, score); burst(player.x, player.y, '#40e0ff', 40); }
+  let dx = tx - player.x, dy = ty - player.y;
+  for (const hz of hazards) {
+    const awayX = player.x - hz.x, awayY = player.y - hz.y;
+    const d2 = awayX * awayX + awayY * awayY, R = 185;
+    if (d2 < R * R && d2 > 0.01) {
+      const d = Math.sqrt(d2), w = (1 - d / R) * 620;
+      dx += (awayX / d) * w; dy += (awayY / d) * w * 0.35;
     }
   }
-  for (let i = stars.length-1; i >= 0; i--) {
-    const s = stars[i]; s.y += s.vy; s.ph += 0.12;
-    if (s.y - s.r > H) { stars.splice(i,1); continue; }
-    const dx = s.x-player.x, dy = s.y-player.y;
-    if (dx*dx + dy*dy < (player.r + s.r + 4)**2) {
-      stars.splice(i,1); score += 50; burst(s.x, s.y, '#ffd94d', 16);
-      pops.push({ x: s.x, y: s.y, text: '+50', life: 40 });
+  dx += (canvas.width / 2 - player.x) * 0.12;
+  const len = Math.hypot(dx, dy);
+  if (len > 6) return { x: dx / len * MAX_SPEED, y: dy / len * MAX_SPEED };
+  return { x: 0, y: 0 };
+}
+function desiredVelocity() {
+  if (demoMode) return autopilot();
+  let dx = 0, dy = 0;
+  if (keysDown.has('arrowleft') || keysDown.has('a')) dx -= 1;
+  if (keysDown.has('arrowright') || keysDown.has('d')) dx += 1;
+  if (keysDown.has('arrowup') || keysDown.has('w')) dy -= 1;
+  if (keysDown.has('arrowdown') || keysDown.has('s')) dy += 1;
+  if (dx === 0 && dy === 0) return { x: 0, y: 0 };
+  const len = Math.hypot(dx, dy);
+  return { x: dx / len * MAX_SPEED, y: dy / len * MAX_SPEED };
+}
+function update(dt) {
+  if (state.mode !== 'play') {
+    if (state.mode === 'over') {
+      state.overTimer += dt;
+      if (demoMode && state.overTimer > 1.1) startGame();
+    }
+    return;
+  }
+  state.elapsed += dt;
+  const want = desiredVelocity();
+  const blend = 1 - Math.exp(-11 * dt);
+  player.vx += (want.x - player.vx) * blend;
+  player.vy += (want.y - player.vy) * blend;
+  player.x += player.vx * dt;
+  player.y += player.vy * dt;
+  player.x = Math.max(player.r, Math.min(canvas.width - player.r, player.x));
+  player.y = Math.max(HUD_H + player.r, Math.min(canvas.height - player.r, player.y));
+  if (player.invuln > 0) player.invuln -= dt;
+  trailAcc += dt;
+  while (trailAcc > 0.016) {
+    trailAcc -= 0.016;
+    particles.push({
+      x: player.x - player.vx * 0.03, y: player.y - player.vy * 0.03,
+      vx: -player.vx * 0.12, vy: -player.vy * 0.12,
+      life: 0.34, max: 0.34, r: 3.6, color: COLORS.orb
+    });
+  }
+  state.hazardTimer -= dt;
+  const interval = Math.max(0.34, 0.85 / difficulty());
+  if (state.hazardTimer <= 0) { spawnHazard(); state.hazardTimer = interval * (0.7 + Math.random() * 0.6); }
+  state.starTimer -= dt;
+  if (state.starTimer <= 0) { if (stars.length < 4) spawnStar(); state.starTimer = 0.75 + Math.random() * 0.5; }
+  for (let i = hazards.length - 1; i >= 0; i--) {
+    const hz = hazards[i];
+    hz.sway += hz.swaySpeed * dt; hz.angle += hz.spin * dt;
+    hz.x += Math.sin(hz.sway) * hz.swayAmp * dt;
+    hz.y += hz.vy * dt;
+    if (hz.y - hz.size > canvas.height) { hazards.splice(i, 1); continue; }
+    const dx = hz.x - player.x, dy = hz.y - player.y, rr = hz.size * 0.44 + player.r;
+    if (dx * dx + dy * dy < rr * rr && player.invuln <= 0) hurtPlayer(hz);
+  }
+  for (let i = stars.length - 1; i >= 0; i--) {
+    const s = stars[i];
+    s.y += s.vy * dt; s.spin += dt * 2.2;
+    if (s.y > canvas.height + 20 || state.elapsed - s.born > 9) { stars.splice(i, 1); continue; }
+    const dx = s.x - player.x, dy = s.y - player.y, rr = s.r + player.r + 3;
+    if (dx * dx + dy * dy < rr * rr) {
+      state.score += STAR_POINTS;
+      addPopup(s.x, s.y - 14, '+' + STAR_POINTS);
+      spawnBurst(s.x, s.y, COLORS.star, 14);
+      stars.splice(i, 1);
     }
   }
-  if (shake > 0) shake *= 0.88;
-  if (flash > 0) flash -= 0.03;
+  for (let i = popups.length - 1; i >= 0; i--) {
+    popups[i].y -= 44 * dt; popups[i].life -= dt;
+    if (popups[i].life <= 0) popups.splice(i, 1);
+  }
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vx *= Math.exp(-2.4 * dt); p.vy *= Math.exp(-2.4 * dt);
+    p.life -= dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+  if (state.shake > 0) state.shake -= dt;
+  if (state.flash > 0) state.flash -= dt * 1.8;
 }
-
-// ---------- draw ----------
-function star5(x, y, r, color) {
+function drawGrid(t) {
+  ctx.save();
+  ctx.strokeStyle = COLORS.grid; ctx.lineWidth = 1;
+  const gap = 52, off = (t * 26) % gap;
+  ctx.beginPath();
+  for (let x = 0; x <= canvas.width; x += gap) { ctx.moveTo(x, 0); ctx.lineTo(x, canvas.height); }
+  for (let y = -gap + off; y <= canvas.height; y += gap) { ctx.moveTo(0, y); ctx.lineTo(canvas.width, y); }
+  ctx.stroke();
+  ctx.restore();
+}
+function drawHeart(x, y, s, filled) {
+  ctx.save();
+  ctx.translate(x, y); ctx.scale(s, s);
+  ctx.beginPath();
+  ctx.moveTo(0, 3.2);
+  ctx.bezierCurveTo(-5.5, -2.4, -2.8, -6.4, 0, -3.4);
+  ctx.bezierCurveTo(2.8, -6.4, 5.5, -2.4, 0, 3.2);
+  ctx.closePath();
+  if (filled) { ctx.shadowColor = COLORS.heart; ctx.shadowBlur = 12; ctx.fillStyle = COLORS.heart; }
+  else { ctx.fillStyle = 'rgba(255,77,109,0.16)'; }
+  ctx.fill();
+  ctx.restore();
+}
+function drawStarShape(s) {
+  const pulse = 1 + Math.sin(state.elapsed * 5 + s.born * 7) * 0.12;
+  ctx.save();
+  ctx.translate(s.x, s.y); ctx.rotate(s.spin); ctx.scale(pulse, pulse);
   ctx.beginPath();
   for (let i = 0; i < 10; i++) {
-    const rad = i % 2 ? r*0.45 : r, a = -Math.PI/2 + i*Math.PI/5;
-    ctx[i ? 'lineTo' : 'moveTo'](x + Math.cos(a)*rad, y + Math.sin(a)*rad);
+    const rad = i % 2 === 0 ? s.r + 3 : (s.r + 3) * 0.46;
+    const a = (i / 10) * TAU - Math.PI / 2;
+    if (i === 0) ctx.moveTo(Math.cos(a) * rad, Math.sin(a) * rad);
+    else ctx.lineTo(Math.cos(a) * rad, Math.sin(a) * rad);
   }
-  ctx.closePath(); ctx.fillStyle = color; ctx.fill();
+  ctx.closePath();
+  ctx.shadowColor = COLORS.star; ctx.shadowBlur = 18;
+  ctx.fillStyle = COLORS.star; ctx.fill();
+  ctx.shadowBlur = 0; ctx.fillStyle = COLORS.starCore;
+  ctx.beginPath(); ctx.arc(0, 0, 3.4, 0, TAU); ctx.fill();
+  ctx.restore();
 }
-
-function draw() {
+function drawHazard(hz) {
   ctx.save();
-  if (shake > 0.4) ctx.translate((Math.random()-0.5)*shake, (Math.random()-0.5)*shake);
-  // background grid + stars
-  const g = ctx.createLinearGradient(0, 0, 0, H);
-  g.addColorStop(0, '#0a0e26'); g.addColorStop(1, '#05060f');
-  ctx.fillStyle = g; ctx.fillRect(-20, -20, W+40, H+40);
-  ctx.strokeStyle = 'rgba(80,110,255,0.10)'; ctx.lineWidth = 1;
-  for (let x = 0; x <= W; x += 48) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
-  for (let y = 0; y <= H; y += 48) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
-  for (const s of bgStars) { ctx.fillStyle = 'rgba(200,220,255,0.5)'; ctx.fillRect(s.x, s.y, s.s, s.s); }
-
-  // stars to collect
-  for (const s of stars) {
-    ctx.save(); ctx.shadowColor = '#ffd94d'; ctx.shadowBlur = 16;
-    star5(s.x, s.y + Math.sin(s.ph)*2, s.r, '#ffd94d'); ctx.restore();
-  }
-  // hazard blocks
-  for (const b of blocks) {
-    ctx.save(); ctx.translate(b.x, b.y); ctx.rotate(b.rot);
-    ctx.shadowColor = '#ff3ea4'; ctx.shadowBlur = 18;
-    ctx.fillStyle = '#ff3ea4'; ctx.fillRect(-b.s/2, -b.s/2, b.s, b.s);
-    ctx.shadowBlur = 0; ctx.fillStyle = 'rgba(0,0,0,0.35)';
-    ctx.fillRect(-b.s/4, -b.s/4, b.s/2, b.s/2); ctx.restore();
-  }
-  // particles
-  for (const p of parts) {
-    ctx.globalAlpha = Math.max(0, p.life/p.max); ctx.fillStyle = p.color;
-    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 6.283); ctx.fill();
-  }
-  ctx.globalAlpha = 1;
-
-  // player orb trail
-  for (let i = 0; i < trail.length; i++) {
-    const tp = trail[i], f = i / trail.length;
-    ctx.globalAlpha = f * 0.35; ctx.fillStyle = '#40e0ff';
-    ctx.beginPath(); ctx.arc(tp.x, tp.y, player.r * f, 0, 6.283); ctx.fill();
-  }
-  ctx.globalAlpha = 1;
-  // player orb (hidden for a beat right after game over explosion)
-  if (state !== 'over') {
-    ctx.save();
-    ctx.shadowColor = '#40e0ff'; ctx.shadowBlur = 24;
-    const pg = ctx.createRadialGradient(player.x-4, player.y-5, 2, player.x, player.y, player.r+2);
-    pg.addColorStop(0, '#d8fbff'); pg.addColorStop(0.55, '#40e0ff'); pg.addColorStop(1, '#0e7fd8');
-    ctx.fillStyle = pg; ctx.beginPath(); ctx.arc(player.x, player.y, player.r, 0, 6.283); ctx.fill();
-    ctx.restore();
-  }
-
-  // floating score popups
-  ctx.textAlign = 'center'; ctx.font = '800 20px "Segoe UI", sans-serif';
-  for (let i = pops.length-1; i >= 0; i--) {
-    const p = pops[i]; p.y -= 0.9;
-    ctx.globalAlpha = Math.max(0, p.life/40); ctx.fillStyle = '#ffd94d';
-    ctx.fillText(p.text, p.x, p.y);
-    if (--p.life <= 0) pops.splice(i, 1);
-  }
-  ctx.globalAlpha = 1;
-
-  // HUD (not on the title screen)
-  if (state !== 'title') {
-  ctx.fillStyle = '#eaf6ff'; ctx.font = '700 22px "Segoe UI", sans-serif'; ctx.textAlign = 'left';
-  ctx.fillText('SCORE ' + score, 18, 34);
-  ctx.textAlign = 'right'; ctx.fillStyle = '#8fb8ff';
-  ctx.fillText('BEST ' + Math.max(best, score), W-18, 34);
-  ctx.textAlign = 'left';
-  for (let i = 0; i < 3; i++) {
-    ctx.font = '20px sans-serif';
-    ctx.fillStyle = i < lives ? '#ff5b7f' : 'rgba(255,255,255,0.18)';
-    ctx.fillText('♥', 18 + i*24, 62);
-  }
-  if (flash > 0) { ctx.fillStyle = `rgba(255,62,120,${flash*0.35})`; ctx.fillRect(-20, -20, W+40, H+40); }
+  ctx.translate(hz.x, hz.y); ctx.rotate(hz.angle);
+  const h = hz.size / 2;
+  ctx.shadowColor = COLORS.hazard; ctx.shadowBlur = 16;
+  ctx.fillStyle = COLORS.hazard;
+  ctx.beginPath(); ctx.roundRect(-h, -h, hz.size, hz.size, 6); ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = COLORS.hazardEdge; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.roundRect(-h + 3.5, -h + 3.5, hz.size - 7, hz.size - 7, 4); ctx.stroke();
+  ctx.restore();
+}
+function drawPlayer() {
+  const blink = player.invuln > 0 && Math.sin(state.elapsed * 26) > 0;
+  ctx.save();
+  ctx.globalAlpha = blink ? 0.35 : 1;
+  const g = ctx.createRadialGradient(player.x, player.y, 0, player.x, player.y, player.r * 2.6);
+  g.addColorStop(0, 'rgba(77,243,255,0.55)');
+  g.addColorStop(0.45, 'rgba(77,243,255,0.16)');
+  g.addColorStop(1, 'rgba(77,243,255,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(player.x, player.y, player.r * 2.6, 0, TAU); ctx.fill();
+  ctx.shadowColor = COLORS.orb; ctx.shadowBlur = 22;
+  ctx.fillStyle = COLORS.orb;
+  ctx.beginPath(); ctx.arc(player.x, player.y, player.r, 0, TAU); ctx.fill();
+  ctx.shadowBlur = 0; ctx.fillStyle = COLORS.orbCore;
+  ctx.beginPath(); ctx.arc(player.x - 3.5, player.y - 3.5, player.r * 0.42, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+function drawHUD() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(6,8,26,0.82)';
+  ctx.fillRect(0, 0, canvas.width, HUD_H);
+  ctx.strokeStyle = 'rgba(77,243,255,0.35)'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, HUD_H + 0.5); ctx.lineTo(canvas.width, HUD_H + 0.5); ctx.stroke();
+  ctx.font = '700 24px "Segoe UI", system-ui, sans-serif';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = COLORS.ink; ctx.textAlign = 'left';
+  ctx.fillText('SCORE ' + state.score, 20, HUD_H / 2 + 1);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#9fd8ff';
+  ctx.fillText('BEST ' + Math.max(state.best, state.score), canvas.width / 2, HUD_H / 2 + 1);
+  for (let i = 0; i < 3; i++) drawHeart(canvas.width - 30 - i * 34, HUD_H / 2, 2.6, i < state.hearts);
+  ctx.restore();
+}
+function drawCentered(lines) {
+  ctx.save();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  let y = canvas.height * 0.34;
+  for (const [text, font, color, glow] of lines) {
+    ctx.font = font; ctx.fillStyle = color;
+    ctx.shadowColor = glow || color; ctx.shadowBlur = glow ? 30 : 0;
+    ctx.fillText(text, canvas.width / 2, y);
+    y += parseInt(font, 10) * 1.45;
   }
   ctx.restore();
-
-  // screens
-  ctx.textAlign = 'center';
-  if (state === 'title') {
-    ctx.fillStyle = 'rgba(4,6,18,0.55)'; ctx.fillRect(0, 0, W, H);
-    ctx.save(); ctx.shadowColor = '#40e0ff'; ctx.shadowBlur = 34;
-    ctx.fillStyle = '#eaf6ff'; ctx.font = '900 84px "Segoe UI", sans-serif';
-    ctx.fillText('NEON DASH', W/2, 218); ctx.restore();
-    ctx.fillStyle = '#ffd94d'; ctx.font = '600 24px "Segoe UI", sans-serif';
-    ctx.fillText('Dodge the magenta. Catch the gold.', W/2, 268);
-    ctx.fillStyle = '#9fd8ff'; ctx.font = '500 19px "Segoe UI", sans-serif';
-    ctx.fillText('Move: mouse or ← →', W/2, 330);
-    ctx.fillStyle = '#ffffff'; ctx.font = '700 22px "Segoe UI", sans-serif';
-    ctx.fillText(DEMO ? 'AUTO-PLAYING…' : 'Click or press Space to play', W/2, 372);
-  } else if (state === 'over') {
-    ctx.fillStyle = 'rgba(4,6,18,0.62)'; ctx.fillRect(0, 0, W, H);
-    ctx.save(); ctx.shadowColor = '#ff3ea4'; ctx.shadowBlur = 28;
-    ctx.fillStyle = '#ffe9f4'; ctx.font = '900 62px "Segoe UI", sans-serif';
-    ctx.fillText('GAME OVER', W/2, 226); ctx.restore();
-    ctx.fillStyle = '#eaf6ff'; ctx.font = '700 30px "Segoe UI", sans-serif';
-    ctx.fillText('Score ' + score, W/2, 282);
-    ctx.fillStyle = '#8fb8ff'; ctx.font = '500 20px "Segoe UI", sans-serif';
-    ctx.fillText('Best ' + best, W/2, 316);
-    ctx.fillStyle = '#ffffff'; ctx.font = '700 21px "Segoe UI", sans-serif';
-    ctx.fillText(DEMO ? 'RESTARTING…' : 'Click or press Space to play again', W/2, 366);
+}
+function draw() {
+  const t = state.elapsed;
+  ctx.fillStyle = '#04040e';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const vg = ctx.createRadialGradient(canvas.width / 2, canvas.height * 0.42, 80, canvas.width / 2, canvas.height * 0.5, canvas.width * 0.75);
+  vg.addColorStop(0, 'rgba(28,32,86,0.55)');
+  vg.addColorStop(1, 'rgba(4,4,14,0)');
+  ctx.fillStyle = vg;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.save();
+  if (state.shake > 0) {
+    const m = state.shake * 14;
+    ctx.translate((Math.random() - 0.5) * m, (Math.random() - 0.5) * m);
+  }
+  drawGrid(t);
+  for (const s of stars) drawStarShape(s);
+  for (const hz of hazards) drawHazard(hz);
+  for (const p of particles) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, p.life / p.max) * 0.9;
+    ctx.shadowColor = p.color; ctx.shadowBlur = 10;
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, TAU); ctx.fill();
+    ctx.restore();
+  }
+  if (state.mode !== 'title') drawPlayer();
+  ctx.restore();
+  if (state.flash > 0) {
+    ctx.fillStyle = 'rgba(255,45,90,' + (state.flash * 0.28).toFixed(3) + ')';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+  drawHUD();
+  ctx.save();
+  ctx.font = '700 19px "Segoe UI", system-ui, sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  for (const p of popups) {
+    ctx.globalAlpha = Math.max(0, Math.min(1, p.life / 0.5));
+    ctx.fillStyle = p.text.charAt(0) === '+' ? COLORS.star : COLORS.heart;
+    ctx.fillText(p.text, p.x, p.y);
+  }
+  ctx.restore();
+  if (state.mode === 'title') {
+    drawCentered([
+      ['NEON DASH', '900 92px "Segoe UI", system-ui, sans-serif', '#4df3ff', '#4df3ff'],
+      ['Dodge the magenta hazards · Catch the gold stars', '400 25px "Segoe UI", system-ui, sans-serif', '#dff6ff', ''],
+      ['Move with WASD or the arrow keys — 3 hearts, no mercy', '400 21px "Segoe UI", system-ui, sans-serif', '#9fd8ff', ''],
+      ['Press any key to play', '700 23px "Segoe UI", system-ui, sans-serif', '#ffd94d', '']
+    ]);
+    drawPlayer();
+  }
+  if (state.mode === 'over') {
+    ctx.fillStyle = 'rgba(3,3,12,0.66)';
+    ctx.fillRect(0, HUD_H, canvas.width, canvas.height - HUD_H);
+    drawCentered([
+      ['GAME OVER', '900 74px "Segoe UI", system-ui, sans-serif', '#ff2d78', '#ff2d78'],
+      ['Final score: ' + state.score, '700 30px "Segoe UI", system-ui, sans-serif', '#dff6ff', ''],
+      ['Best: ' + state.best, '400 24px "Segoe UI", system-ui, sans-serif', '#9fd8ff', ''],
+      ['Press ENTER to play again', '700 22px "Segoe UI", system-ui, sans-serif', '#ffd94d', '']
+    ]);
   }
 }
-
-function loop() { update(); draw(); requestAnimationFrame(loop); }
-loop();
-if (DEMO) { startRun(); setInterval(() => { if (state === 'over') startRun(); }, 2600); }
+function frame(ts) {
+  if (!frame.last) frame.last = ts;
+  const dt = Math.min(0.033, (ts - frame.last) / 1000);
+  frame.last = ts;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+window.addEventListener('resize', resize);
+window.addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
+  keysDown.add(k);
+  if (demoMode) return;
+  if (state.mode === 'title') startGame();
+  else if (state.mode === 'over' && (k === 'enter' || k === ' ')) startGame();
+});
+window.addEventListener('keyup', (e) => keysDown.delete(e.key.toLowerCase()));
+canvas.addEventListener('pointerdown', () => {
+  if (demoMode) return;
+  if (state.mode !== 'play') startGame();
+});
+loadBest();
+resize();
+if (demoMode) startGame();
+requestAnimationFrame(frame);
 </script>
 </body>
 </html>
